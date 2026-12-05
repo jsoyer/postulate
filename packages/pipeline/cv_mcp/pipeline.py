@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shlex
@@ -420,6 +421,133 @@ def draft_application(repo: CvRepo, name: str) -> dict[str, Any]:
     payload["source"] = "coverletter.yml" if letter else "fallback"
     payload["has_cover_letter"] = bool(app.get("has_cover_letter"))
     return payload
+
+
+# --- Read-only PDF export (cv_get_file) -------------------------------------
+
+# Strict application id: YYYY-MM-slug (lowercase, digits, single hyphens).
+# Rejects '..', '/', '\\', spaces, dots and anything a path could hide in.
+APP_ID_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-[a-z0-9]+(?:-[a-z0-9]+)*$")
+MAX_PDF_BYTES = 10 * 1024 * 1024
+PDF_KINDS = ("cv", "cover_letter")
+FILE_KINDS = (*PDF_KINDS, "both")
+PDF_MIME = "application/pdf"
+_COVER_RE = re.compile(r"^cover[\s_-]*letter", re.IGNORECASE)
+_CV_RE = re.compile(r"^cv(?:[\s_.-]|$)", re.IGNORECASE)
+
+
+class FileAccessError(PermissionError):
+    """A requested file is outside the application folder or not allowed."""
+
+
+def _pdf_kind(filename: str) -> str | None:
+    """Classify an application PDF by name (same rule as drive_deposit)."""
+    stem = filename[:-4] if filename.lower().endswith(".pdf") else filename
+    if _COVER_RE.match(stem):
+        return "cover_letter"
+    if _CV_RE.match(stem):
+        return "cv"
+    return None
+
+
+def _safe_app_dir(repo: CvRepo, name: str) -> Path:
+    if not isinstance(name, str) or not APP_ID_RE.fullmatch(name):
+        raise ValueError(
+            f"Invalid application id {name!r}: expected YYYY-MM-company "
+            "(lowercase letters, digits, hyphens), e.g. 2026-12-openai."
+        )
+    apps_root = repo.apps.resolve()
+    candidate = repo.apps / name
+    if not candidate.exists() and not candidate.is_symlink():
+        raise FileNotFoundError(
+            f"Unknown application {name!r}: no folder applications/{name}/. "
+            "Use cv_list_applications."
+        )
+    resolved = candidate.resolve()
+    if resolved != apps_root / name or not resolved.is_relative_to(apps_root):
+        raise FileAccessError(
+            f"Application folder applications/{name}/ resolves outside applications/; refusing."
+        )
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"applications/{name} is not a folder.")
+    return resolved
+
+
+def _read_pdf(app_dir: Path, entry: Path, max_bytes: int) -> bytes:
+    """Read one PDF after confirming it stays inside app_dir. Never writes."""
+    target = entry.resolve()
+    if not target.is_relative_to(app_dir) or target.parent != app_dir:
+        raise FileAccessError(
+            f"{entry.name!r} is a symlink pointing outside the application folder; refusing."
+        )
+    if not target.is_file():
+        raise FileAccessError(f"{entry.name!r} is not a regular file; refusing.")
+    size = target.stat().st_size
+    if size > max_bytes:
+        raise FileAccessError(
+            f"{entry.name!r} is {size} bytes, over the {max_bytes} byte limit; refusing."
+        )
+    with target.open("rb") as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise FileAccessError(
+            f"{entry.name!r} grew past the {max_bytes} byte limit while reading; refusing."
+        )
+    if not data.startswith(b"%PDF-"):
+        raise FileAccessError(f"{entry.name!r} does not look like a PDF (missing %PDF- header).")
+    return data
+
+
+def get_application_files(
+    repo: CvRepo,
+    name: str,
+    kind: str = "both",
+    max_bytes: int = MAX_PDF_BYTES,
+) -> list[dict[str, Any]]:
+    """Return the PDF(s) of one application as bytes + metadata. Read-only.
+
+    Only ``*.pdf`` files directly inside ``applications/<name>/`` are
+    eligible. Symlinks leaving the folder, oversized files and non-PDF
+    content are refused. Nothing under applications/ is ever modified.
+
+    Each item: {kind, filename, mimeType, size, sha256, data(bytes)}.
+    """
+    if kind not in FILE_KINDS:
+        raise ValueError(f"Invalid kind {kind!r}: expected one of {', '.join(FILE_KINDS)}.")
+    app_dir = _safe_app_dir(repo, name)
+    wanted = PDF_KINDS if kind == "both" else (kind,)
+
+    found: dict[str, list[Path]] = {k: [] for k in wanted}
+    for entry in sorted(app_dir.iterdir(), key=lambda p: p.name):
+        if not entry.name.lower().endswith(".pdf"):
+            continue
+        entry_kind = _pdf_kind(entry.name)
+        if entry_kind in found:
+            found[entry_kind].append(entry)
+
+    missing = [k for k in wanted if not found[k]]
+    if missing:
+        labels = {"cv": "CV", "cover_letter": "cover letter"}
+        raise FileNotFoundError(
+            f"No {' or '.join(labels[k] for k in missing)} PDF in applications/{name}/. "
+            "Run cv_run_pipeline (or make app NAME=…) first."
+        )
+
+    files: list[dict[str, Any]] = []
+    for file_kind in wanted:
+        for entry in found[file_kind]:
+            data = _read_pdf(app_dir, entry, max_bytes)
+            files.append(
+                {
+                    "kind": file_kind,
+                    "filename": entry.name,
+                    "mimeType": PDF_MIME,
+                    "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "data": data,
+                }
+            )
+    return files
 
 
 
