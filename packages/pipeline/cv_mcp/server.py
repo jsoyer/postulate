@@ -12,8 +12,11 @@ GitHub PR. Pair it with Gmail/GitHub MCPs for those.
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
+from typing import Literal
+from urllib.parse import quote
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +25,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import BlobResourceContents, EmbeddedResource, TextContent
 from pydantic import BaseModel, ConfigDict, Field
 
 from cv_mcp.pipeline import (
@@ -30,6 +34,7 @@ from cv_mcp.pipeline import (
     draft_application,
     draft_followup,
     get_application,
+    get_application_files,
     ingest_job,
     list_applications,
     list_followups,
@@ -111,6 +116,28 @@ class GetAppInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     name: str = Field(..., min_length=3, max_length=80, description="Application folder, e.g. 2026-02-anthropic")
+
+
+class GetFileInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    name: str = Field(
+        ...,
+        min_length=3,
+        max_length=80,
+        description="Application id (folder under applications/), e.g. 2026-12-openai",
+    )
+    kind: Literal["cv", "cover_letter", "both"] = Field(
+        default="both",
+        description="Which PDF(s): cv, cover_letter, or both",
+    )
+    inline_base64: bool = Field(
+        default=True,
+        description=(
+            "Also put each PDF as content_base64 in the JSON text block. Set false "
+            "if your client reads the embedded resource blobs (halves the payload)."
+        ),
+    )
 
 
 class SetStatusInput(BaseModel):
@@ -249,6 +276,66 @@ async def cv_get_application(params: GetAppInput) -> str:
         return _error(exc)
 
 
+def _file_uri(name: str, filename: str) -> str:
+    return f"cv://applications/{quote(name, safe='')}/{quote(filename, safe='')}"
+
+
+@mcp.tool(
+    name="cv_get_file",
+    annotations={
+        "title": "Download application PDFs",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def cv_get_file(params: GetFileInput):  # noqa: ANN201 — no return annotation on purpose
+    # FastMCP would otherwise infer an output schema and duplicate every blob into
+    # structuredContent, tripling the payload. Content blocks are returned as-is.
+    """Return the CV and/or cover-letter PDF bytes for one application (read-only).
+
+    Use this to attach the PDFs to the Gmail DRAFT built from
+    cv_draft_application (whose attachment paths are local to this machine).
+
+    Output:
+    1. A JSON text block: {ok, name, kind, files: [{kind, filename, mimeType,
+       size, sha256, uri, content_base64}]} (content_base64 omitted when
+       inline_base64=false).
+    2. One embedded resource per PDF (blob = base64, mimeType application/pdf,
+       uri cv://applications/<name>/<filename>).
+
+    Only *.pdf files directly inside applications/<name>/ are served
+    (max 10 MB each). Never modifies anything. Errors return {ok: false, error}.
+    """
+    try:
+        files = get_application_files(_repo(), params.name, params.kind)
+    except Exception as exc:
+        return [TextContent(type="text", text=_error(exc))]
+
+    summary: list[dict[str, Any]] = []
+    blobs: list[TextContent | EmbeddedResource] = []
+    for item in files:
+        encoded = base64.b64encode(item["data"]).decode("ascii")
+        uri = _file_uri(params.name, item["filename"])
+        entry = {key: item[key] for key in ("kind", "filename", "mimeType", "size", "sha256")}
+        entry["uri"] = uri
+        if params.inline_base64:
+            entry["content_base64"] = encoded
+        summary.append(entry)
+        blobs.append(
+            EmbeddedResource(
+                type="resource",
+                resource=BlobResourceContents(uri=uri, mimeType=item["mimeType"], blob=encoded),
+            )
+        )
+    header = TextContent(
+        type="text",
+        text=_json({"ok": True, "name": params.name, "kind": params.kind, "files": summary}),
+    )
+    return [header, *blobs]
+
+
 @mcp.tool(
     name="cv_set_status",
     annotations={
@@ -336,8 +423,9 @@ def apply_workflow() -> str:
         "1. Call cv_qualify_job with the job text.\n"
         "2. If recommendation is apply, or the user validates, call cv_run_pipeline\n"
         "   with the same company/position/job_text and confirm=true.\n"
-        "3. Call cv_draft_application. Create a Gmail DRAFT (subject + body +\n"
-        "   PDF attachments). Do not send.\n"
+        "3. Call cv_draft_application, then cv_get_file kind=both for the PDF\n"
+        "   bytes. Create a Gmail DRAFT (subject + body + PDF attachments).\n"
+        "   Do not send.\n"
         "4. After the user sends, cv_set_status name=… status=Applied.\n"
         "5. On later turns, cv_list_followups then cv_draft_followup — Gmail DRAFT only.\n"
     )
