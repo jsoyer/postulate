@@ -243,6 +243,17 @@ def render_languages_interests(languages, interests):
 # ---------------------------------------------------------------------------
 
 
+_LINKEDIN_PROFILE_RE = re.compile(r"https?://(?:www\.)?(linkedin\.com/in/[A-Za-z0-9-]+)/?(?![\w/%?#-])", re.I)
+
+
+def render_letter_prose(text):
+    """Shorten LinkedIn profile labels while preserving the original link target."""
+    return _LINKEDIN_PROFILE_RE.sub(
+        lambda m: rf"\href{{{m[0]}}}{{{m[1]}}}",
+        process_text(text),
+    )
+
+
 def render_coverletter(cl_data, personal, theme=None, pdfa=False, draft=False, lang=None):
     """Render CoverLetter.tex from cover letter YAML + personal info."""
     cl_defaults = {**DEFAULT_CL_THEME, **(cl_data.get("theme") or {})}
@@ -307,11 +318,11 @@ def render_coverletter(cl_data, personal, theme=None, pdfa=False, draft=False, l
 
     for s in cl_data["sections"]:
         sections.append(f"\\lettersection{{{process_text(s['title'])}}}")
-        sections.append(process_text(s["content"]).replace("\n", "\n\n"))
+        sections.append(render_letter_prose(s["content"]).replace("\n", "\n\n"))
         sections.append("")
 
     if "closing_paragraph" in cl_data:
-        sections.append(process_text(cl_data["closing_paragraph"]).replace("\n", "\n\n"))
+        sections.append(render_letter_prose(cl_data["closing_paragraph"]).replace("\n", "\n\n"))
         sections.append("")
 
     sections.append("\\end{cvletter}")

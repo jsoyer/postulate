@@ -91,6 +91,39 @@ def test_call_cli_nonzero_exit() -> None:
             which=lambda name: "/opt/claude" if name == "claude" else None,
         )
 
+
+@pytest.mark.parametrize(
+    ("code", "stdout", "stderr", "reason"),
+    [
+        (1, "", "moshi-hook: hooks module not loaded in this mode (--bare)", "hook"),
+        (1, "", "You hit your usage limit (5h)", "usage-limit"),
+        (0, "You've hit your limit · resets 6pm", "", "usage-limit"),
+        (1, "", "Authentication failed. Invalid API key", "auth"),
+        (0, "Not logged in", "", "auth"),
+        (1, "", "Connection timed out", "timeout"),
+        (1, "", "Process killed", "other"),
+        (0, " ", "", "empty stdout"),
+    ],
+)
+def test_cli_classifies_failures_without_raw_output(code, stdout, stderr, reason):
+    def runner(cmd, **kwargs):
+        raw = f"{stderr} private diagnostic" if stderr else stderr
+        return subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr=raw)
+
+    with pytest.raises(RuntimeError, match=reason) as error:
+        call_cli("claude", "private prompt", which=lambda _: "/mock/claude", runner=runner)
+    assert "private" not in str(error.value)
+
+
+def test_cli_timeout_does_not_expose_command():
+    def runner(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    with pytest.raises(RuntimeError, match="timeout") as error:
+        call_cli("claude", "private prompt", which=lambda _: "/mock/claude", runner=runner)
+    assert "private prompt" not in str(error.value)
+
+
 def test_opencode_argv_includes_model() -> None:
     seen: dict[str, object] = {}
 

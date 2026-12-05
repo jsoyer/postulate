@@ -8,12 +8,14 @@ OpenCode is allowed: HTTP API (`OPENCODE_URL`) or `opencode run -m provider/mode
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 # Harnesses: they drive a repo (tools, MCP, TUI). Not tailor backends.
 HARNESS_BINARIES = frozenset({"omp", "pi"})
@@ -163,6 +165,50 @@ def cli_available(provider: str, *, which: Callable[[str], str | None] | None = 
     return finder(spec.binary) is not None
 
 
+class BackendFailure(RuntimeError):
+    """A backend failure with a safe category and message."""
+
+    def __init__(self, reason: str, message: str | None = None):
+        self.reason = reason
+        super().__init__(message or reason)
+
+
+_USAGE_ERROR = re.compile(
+    r"rate[ _-]?limit|usage[ _-]limit|hit your (?:usage )?limit|quota (?:has been )?exceeded|"
+    r"too many requests|out of (?:usage|credits)|insufficient[_ ]quota|\b429\b",
+    re.I,
+)
+_AUTH_ERROR = re.compile(
+    r"authenticat\w*|unauthorized|forbidden|(?:invalid|missing|expired) (?:api key|token)|"
+    r"oauth|not logged in|(?:please (?:log|sign) in)|login required|\b(?:401|403)\b",
+    re.I,
+)
+
+
+def failure_reason(error: Exception | str) -> str:
+    """Classify diagnostics without copying them into logs or exceptions."""
+    if isinstance(error, BackendFailure):
+        return error.reason
+    if isinstance(error, HTTPError):
+        return {401: "auth", 403: "auth", 429: "usage-limit", 408: "timeout", 504: "timeout"}.get(error.code, "other")
+    if isinstance(error, URLError):
+        return failure_reason(error.reason) if isinstance(error.reason, TimeoutError) else "other"
+    if isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
+        return "timeout"
+    diagnostic = str(error)
+    if re.search(r"moshi-hook|hooks? module|hook (?:error|failed|failure)", diagnostic, re.I):
+        return "hook"
+    if _USAGE_ERROR.search(diagnostic):
+        return "usage-limit"
+    if _AUTH_ERROR.search(diagnostic):
+        return "auth"
+    if re.search(r"timed out|timeout", diagnostic, re.I):
+        return "timeout"
+    if re.search(r"returned (?:empty|no text)", diagnostic, re.I):
+        return "empty output"
+    return "other"
+
+
 def call_cli(
     provider: str,
     prompt: str,
@@ -181,10 +227,7 @@ def call_cli(
     finder = which or shutil.which
     binary = finder(spec.binary)
     if not binary:
-        raise RuntimeError(
-            f"{spec.binary} CLI not found on PATH. Log in once (`{spec.binary} login`) "
-            "or set the API key instead."
-        )
+        raise BackendFailure("unavailable", f"{spec.binary} CLI not found on PATH")
     tmp = Path(tempfile.mkdtemp(prefix="cv-ai-cli-"))
     prompt_file = tmp / "prompt.txt"
     try:
@@ -201,12 +244,22 @@ def call_cli(
             env=os.environ.copy(),
             check=False,
         )
+    except (OSError, subprocess.SubprocessError) as exc:
+        reason = failure_reason(exc)
+        raise BackendFailure(reason, f"{spec.binary} CLI failed ({reason})") from None
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()[-1500:]
-        raise RuntimeError(f"{spec.binary} CLI failed (exit {proc.returncode}): {err}")
+        reason = failure_reason(f"{proc.stderr or ''}\n{proc.stdout or ''}")
+        raise BackendFailure(reason, f"{spec.binary} CLI failed (exit {proc.returncode}, {reason})")
     text = (proc.stdout or "").strip()
     if not text:
-        raise RuntimeError(f"{spec.binary} CLI returned empty stdout")
+        raise BackendFailure("empty output", f"{spec.binary} CLI returned empty stdout")
+    # Some CLI versions print a login or quota notice and exit successfully.
+    first_line = text.splitlines()[0]
+    notice = r"^(?:error:|api error:|moshi-hook:|you(?:'ve| have) hit|usage[ _-]limit|rate[ _-]limit|not logged in|please (?:log|sign) in)"
+    if re.match(notice, first_line, re.I):
+        reason = failure_reason(first_line)
+        if reason in {"auth", "usage-limit", "hook", "timeout"}:
+            raise BackendFailure(reason, f"{spec.binary} CLI failed ({reason})")
     return text

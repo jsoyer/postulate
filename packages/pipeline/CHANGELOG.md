@@ -14,6 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   JSON text block plus one embedded resource blob per PDF, so remote bots can attach them to Gmail drafts.
   Strict id regex, path-traversal and symlink guards, 10 MB cap, `%PDF-` header check.
 
+- Tailoring tries the requested AI backend, then `AI_FALLBACK` (defaults to
+  `claude,codex,grok`). The MCP application response reports the last backend
+  used and the outcomes of each backend attempt.
+
+### Fixed
+
+- Manual `make tailor` commits the application in the repo that owns
+  `APP_DIR`. MCP runs pass `TAILOR_GIT=0` and skip the Git step.
+- Factcheck recognizes durations such as “Over 14 years” without flagging them
+  as product names. Cover letters display a shorter LinkedIn profile URL with
+  the original destination.
+
 ## [1.0.0] - 2026-03-10
 
 ### Added

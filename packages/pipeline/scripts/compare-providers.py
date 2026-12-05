@@ -122,7 +122,7 @@ def _call_provider(provider: str, api_key: str | None, prompt: str) -> dict:
     """Call one provider and return result dict."""
     t0 = time.time()
     try:
-        raw = call_ai(prompt, provider, api_key)
+        raw = call_ai(prompt, provider, api_key, fallback=False)
         yaml_text = _extract_yaml(raw)
         data = yaml.safe_load(yaml_text)
         if not isinstance(data, dict) or "personal" not in data:
