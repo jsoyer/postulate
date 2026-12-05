@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`cv_get_file` MCP tool** — read-only download of an application's CV and/or cover-letter PDF
+  (`kind`: `cv` | `cover_letter` | `both`). Returns filename, mimeType, size, sha256 and base64 in a
+  JSON text block plus one embedded resource blob per PDF, so remote bots can attach them to Gmail drafts.
+  Strict id regex, path-traversal and symlink guards, 10 MB cap, `%PDF-` header check.
+
 ## [1.0.0] - 2026-03-10
 
 ### Added
