@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Claude CLI subscription sessions retain OAuth login by omitting `--bare`
+  when no Anthropic API key is configured. Authentication and quota errors
+  take precedence over plugin hook warnings in fallback diagnostics.
 - Manual `make tailor` commits the application in the repo that owns
   `APP_DIR`. MCP runs pass `TAILOR_GIT=0` and skip the Git step.
 - Factcheck recognizes durations such as “Over 14 years” without flagging them

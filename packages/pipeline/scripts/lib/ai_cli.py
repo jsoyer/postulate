@@ -49,12 +49,14 @@ def _claude_argv(binary: str, prompt_file: Path, model: str | None) -> list[str]
         binary,
         "-p",
         prompt,
-        "--bare",
         "--output-format",
         "text",
         "--permission-mode",
         "plan",
     ]
+    # Bare mode ignores the login session used by Claude subscriptions.
+    if os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        cmd.append("--bare")
     if model:
         cmd.extend(["--model", model])
     return cmd
@@ -174,15 +176,17 @@ class BackendFailure(RuntimeError):
 
 
 _USAGE_ERROR = re.compile(
-    r"rate[ _-]?limit|usage[ _-]limit|hit your (?:usage )?limit|quota (?:has been )?exceeded|"
+    r"rate[ _-]?limit|usage[ _-]limit|hit your(?: [\w-]+){0,4} limit|\bresets(?: at| in)? \d|quota (?:has been )?exceeded|"
     r"too many requests|out of (?:usage|credits)|insufficient[_ ]quota|\b429\b",
     re.I,
 )
 _AUTH_ERROR = re.compile(
     r"authenticat\w*|unauthorized|forbidden|(?:invalid|missing|expired) (?:api key|token)|"
-    r"oauth|not logged in|(?:please (?:log|sign) in)|login required|\b(?:401|403)\b",
+    r"oauth|not logged in|please (?:log|sign) in|please run /login|login required|\b(?:401|403)\b",
     re.I,
 )
+
+_HOOK_ERROR = re.compile(r"moshi-hook|hooks? module|hook (?:error|failed|failure)", re.I)
 
 
 def failure_reason(error: Exception | str) -> str:
@@ -196,8 +200,6 @@ def failure_reason(error: Exception | str) -> str:
     if isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
         return "timeout"
     diagnostic = str(error)
-    if re.search(r"moshi-hook|hooks? module|hook (?:error|failed|failure)", diagnostic, re.I):
-        return "hook"
     if _USAGE_ERROR.search(diagnostic):
         return "usage-limit"
     if _AUTH_ERROR.search(diagnostic):
@@ -206,6 +208,14 @@ def failure_reason(error: Exception | str) -> str:
         return "timeout"
     if re.search(r"returned (?:empty|no text)", diagnostic, re.I):
         return "empty output"
+    # Hook diagnostics can accompany a separate process failure.
+    if _HOOK_ERROR.search(diagnostic):
+        if any(
+            re.match(r"^(?:(?:api )?error|fatal):", line.lstrip(), re.I) and not _HOOK_ERROR.search(line)
+            for line in diagnostic.splitlines()
+        ):
+            return "other"
+        return "hook"
     return "other"
 
 
@@ -252,14 +262,21 @@ def call_cli(
     if proc.returncode != 0:
         reason = failure_reason(f"{proc.stderr or ''}\n{proc.stdout or ''}")
         raise BackendFailure(reason, f"{spec.binary} CLI failed (exit {proc.returncode}, {reason})")
-    text = (proc.stdout or "").strip()
+    stdout = (proc.stdout or "").strip()
+    # Ignore leading hook warnings while retaining the generated response.
+    lines = stdout.splitlines(keepends=True)
+    first_output = next((idx for idx, line in enumerate(lines) if not _HOOK_ERROR.match(line)), len(lines))
+    text = "".join(lines[first_output:]).lstrip()
     if not text:
         raise BackendFailure("empty output", f"{spec.binary} CLI returned empty stdout")
     # Some CLI versions print a login or quota notice and exit successfully.
     first_line = text.splitlines()[0]
-    notice = r"^(?:error:|api error:|moshi-hook:|you(?:'ve| have) hit|usage[ _-]limit|rate[ _-]limit|not logged in|please (?:log|sign) in)"
+    notice = (
+        r"^(?:error:|api error:|you(?:'ve| have) hit|usage[ _-]limit|rate[ _-]limit|"
+        r"resets\b|not logged in|please (?:run /login|log|sign)\b)"
+    )
     if re.match(notice, first_line, re.I):
         reason = failure_reason(first_line)
-        if reason in {"auth", "usage-limit", "hook", "timeout"}:
+        if reason in {"auth", "usage-limit", "timeout"}:
             raise BackendFailure(reason, f"{spec.binary} CLI failed ({reason})")
     return text
