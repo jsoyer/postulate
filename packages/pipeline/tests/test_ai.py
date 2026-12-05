@@ -2,6 +2,7 @@
 
 import io
 import json
+import subprocess
 import urllib.error
 import urllib.request
 from unittest.mock import MagicMock, patch
@@ -14,6 +15,7 @@ from lib.ai import (
     VALID_PROVIDERS,
     call_ai,
     call_claude,
+    record_ai_backends,
 )
 
 
@@ -99,15 +101,21 @@ class TestCallAiDispatcher:
         with pytest.raises(ValueError, match="Unknown provider"):
             call_ai("prompt", "nonexistent_provider")
 
-    def test_antigravity_without_cli_raises_value_error(self):
-        with patch("lib.ai_cli.cli_available", return_value=False):
-            with pytest.raises(ValueError, match="antigravity requires a logged-in CLI"):
-                call_ai("prompt", "antigravity", api_key=None)
-
-    def test_claude_without_api_key_raises_value_error(self):
-        with patch("lib.ai_cli.cli_available", return_value=False):
-            with pytest.raises(ValueError, match="claude requires an API key"):
-                call_ai("prompt", "claude", api_key=None)
+    def test_skips_missing_clis(self, monkeypatch):
+        monkeypatch.delenv("AI_FALLBACK", raising=False)
+        for key in ("ANTHROPIC_API_KEY", "XAI_API_KEY"):
+            monkeypatch.delenv(key, raising=False)
+        with (
+            patch("lib.ai_cli.cli_available", side_effect=lambda backend: backend == "codex"),
+            patch("lib.ai_cli.call_cli", return_value="from-cli") as cli,
+            record_ai_backends() as trace,
+        ):
+            assert call_ai("prompt", "claude") == "from-cli"
+        cli.assert_called_once_with("codex", "prompt", model=None)
+        assert trace == [{"used": "codex", "attempts": [
+            {"backend": "claude", "status": "unavailable"},
+            {"backend": "codex", "status": "used"},
+        ]}]
 
     def test_openai_without_key_uses_cli_when_available(self):
         with patch("lib.ai_cli.cli_available", return_value=True), patch(
@@ -130,13 +138,50 @@ class TestCallAiDispatcher:
             assert call_ai("prompt", "claude", api_key="k") == "from-api"
             mock_api.assert_called_once()
 
-    def test_cli_failure_without_key_still_raises(self):
+    def test_all_fail_in_configured_order_without_repeats(self, monkeypatch, capsys):
+        monkeypatch.setenv("AI_FALLBACK", " codex, xai ,grok,claude,codex")
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("XAI_API_KEY", raising=False)
         with (
             patch("lib.ai_cli.cli_available", return_value=True),
-            patch("lib.ai_cli.call_cli", side_effect=RuntimeError("OAuth expired")),
+            patch("lib.ai_cli.call_cli", side_effect=[
+                subprocess.TimeoutExpired(["claude", "private prompt"], 300),
+                RuntimeError("OAuth expired: private token"),
+                " ",
+            ]) as cli,
+            record_ai_backends() as trace,
         ):
-            with pytest.raises(RuntimeError, match="OAuth expired"):
-                call_ai("prompt", "antigravity", api_key=None)
+            with pytest.raises(RuntimeError, match=r"claude \(timeout\), codex \(auth\), grok \(empty output\)") as error:
+                call_ai("private prompt", "claude", model="initial-model")
+        assert "private" not in str(error.value)
+        assert "private" not in str(trace) + capsys.readouterr().err
+        assert [(call.args[0], call.kwargs["model"]) for call in cli.call_args_list] == [
+            ("claude", "initial-model"), ("codex", None), ("grok", None),
+        ]
+
+    def test_configured_backend_order_and_safe_log(self, monkeypatch, capsys):
+        monkeypatch.setenv("AI_FALLBACK", "grok,codex")
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        with (
+            patch("lib.ai_cli.cli_available", return_value=True),
+            patch("lib.ai_cli.call_cli", side_effect=[
+                RuntimeError("moshi-hook: hooks module not loaded"),
+                "from-grok",
+            ]) as cli,
+        ):
+            assert call_ai("prompt", "claude") == "from-grok"
+        assert [call.args[0] for call in cli.call_args_list] == ["claude", "grok"]
+        assert "AI backend used: grok (fallback from claude: hook)" in capsys.readouterr().err
+
+    def test_does_not_repeat_codex_cli_for_openai_alias(self, monkeypatch):
+        monkeypatch.setenv("AI_FALLBACK", "codex,grok")
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        with (
+            patch("lib.ai_cli.cli_available", return_value=True),
+            patch("lib.ai_cli.call_cli", side_effect=[RuntimeError("CLI failed"), "from-grok"]) as cli,
+        ):
+            assert call_ai("prompt", "chatgpt") == "from-grok"
+        assert [call.args[0] for call in cli.call_args_list] == ["openai", "grok"]
 
     def test_opencode_uses_http_when_url_set(self, monkeypatch):
         monkeypatch.setenv("OPENCODE_URL", "http://127.0.0.1:4096")

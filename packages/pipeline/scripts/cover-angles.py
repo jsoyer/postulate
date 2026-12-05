@@ -34,7 +34,7 @@ except ImportError:
     print("❌ PyYAML required: pip install pyyaml")
     sys.exit(1)
 
-from lib.ai import call_ai, KEY_ENV, VALID_PROVIDERS
+from lib.ai import call_ai, VALID_PROVIDERS
 from lib.locked_facts import application_company, load_locked_facts, prompt_block
 from lib.common import load_env, REPO_ROOT
 
@@ -185,13 +185,6 @@ def main():
         print(f"❌ Directory not found: {app_dir}")
         sys.exit(1)
 
-    # Resolve API key
-    key_env = KEY_ENV.get(args.ai)
-    api_key = os.environ.get(key_env, "") if key_env else ""
-    if key_env and not api_key:
-        print(f"❌ {key_env} not set — add it to .env")
-        sys.exit(1)
-
     angles = [a.strip() for a in args.angles.split(",") if a.strip() in ANGLE_LABEL]
     if not angles:
         print(f"❌ No valid angles. Choose from: {', '.join(ANGLE_LABEL)}")
@@ -248,7 +241,7 @@ def main():
         )
 
         try:
-            raw = call_ai(prompt + "\n" + prompt_block(facts, company), args.ai, api_key, temperature=0.5)
+            raw = call_ai(prompt + "\n" + prompt_block(facts, company), args.ai, temperature=0.5)
             cl_data = parse_yaml_safe(raw)
 
             # Validate structure

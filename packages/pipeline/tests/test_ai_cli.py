@@ -91,6 +91,78 @@ def test_call_cli_nonzero_exit() -> None:
             which=lambda name: "/opt/claude" if name == "claude" else None,
         )
 
+
+
+@pytest.mark.parametrize("with_key", [False, True])
+def test_claude_bare_mode_requires_api_key(monkeypatch, with_key):
+    if with_key:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    else:
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    def runner(cmd, **kwargs):
+        assert ("--bare" in cmd) == with_key
+        return subprocess.CompletedProcess(cmd, 0, stdout="YAML_OK", stderr="")
+
+    assert call_cli("claude", "prompt", which=lambda _: "/mock/claude", runner=runner) == "YAML_OK"
+
+
+MOSHI_WARNING = "moshi-hook: hooks module not loaded ... (--bare); built-in plugins load regardless"
+LOGIN_NOTICE = "Not logged in - Please run /login"
+USAGE_NOTICE = "You've hit your 5-hour limit - resets 3pm (Europe/Paris)"
+
+
+@pytest.mark.parametrize("warning_in_stdout", [False, True])
+def test_hook_warning_does_not_invalidate_successful_response(warning_in_stdout):
+    def runner(cmd, **kwargs):
+        stdout = f"{MOSHI_WARNING}\nYAML_OK" if warning_in_stdout else "YAML_OK"
+        stderr = "" if warning_in_stdout else MOSHI_WARNING
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr=stderr)
+
+    assert call_cli("claude", "prompt", which=lambda _: "/mock/claude", runner=runner) == "YAML_OK"
+
+
+@pytest.mark.parametrize(
+    ("code", "stdout", "stderr", "reason"),
+    [
+        (1, "", MOSHI_WARNING, "hook"),
+        (0, MOSHI_WARNING, "", "empty stdout"),
+        (1, "", f"{MOSHI_WARNING}\nError: process interrupted", "other"),
+        (1, "", f"{MOSHI_WARNING}\n{LOGIN_NOTICE}", "auth"),
+        (1, LOGIN_NOTICE, MOSHI_WARNING, "auth"),
+        (1, "", "Please run /login", "auth"),
+        (1, "", USAGE_NOTICE, "usage-limit"),
+        (1, USAGE_NOTICE, MOSHI_WARNING, "usage-limit"),
+        (1, "", "resets 3pm (Europe/Paris)", "usage-limit"),
+        (0, USAGE_NOTICE, "", "usage-limit"),
+        (1, "", "You hit your usage limit (5h)", "usage-limit"),
+        (0, "You've hit your limit · resets 6pm", "", "usage-limit"),
+        (1, "", "Authentication failed. Invalid API key", "auth"),
+        (0, "Not logged in", "", "auth"),
+        (1, "", "Connection timed out", "timeout"),
+        (1, "", "Process killed", "other"),
+        (0, " ", "", "empty stdout"),
+    ],
+)
+def test_cli_classifies_failures_without_raw_output(code, stdout, stderr, reason):
+    def runner(cmd, **kwargs):
+        raw = f"{stderr} private diagnostic" if stderr else stderr
+        return subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr=raw)
+
+    with pytest.raises(RuntimeError, match=reason) as error:
+        call_cli("claude", "private prompt", which=lambda _: "/mock/claude", runner=runner)
+    assert "private" not in str(error.value)
+
+
+def test_cli_timeout_does_not_expose_command():
+    def runner(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    with pytest.raises(RuntimeError, match="timeout") as error:
+        call_cli("claude", "private prompt", which=lambda _: "/mock/claude", runner=runner)
+    assert "private prompt" not in str(error.value)
+
+
 def test_opencode_argv_includes_model() -> None:
     seen: dict[str, object] = {}
 

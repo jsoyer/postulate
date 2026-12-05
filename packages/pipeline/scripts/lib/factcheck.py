@@ -302,8 +302,12 @@ def check_text(
     sources = tuple(sources)
     issues += check_figures(text, sources)
     corpus = " ".join(" ".join(sources).casefold().split())
-    for match in _PRODUCT_RE.finditer(_strip_urls(text)):
+    clean = _strip_urls(text)
+    durations = [duration.span() for duration in _YEARS_RE.finditer(clean)]
+    for match in _PRODUCT_RE.finditer(clean):
         product = match.group()
+        if any(match.start() <= start < match.end() for start, _ in durations):
+            continue
         if re.match(
             r"(?:January|February|March|April|May|June|July|August|September|October|November|December) \d",
             product,

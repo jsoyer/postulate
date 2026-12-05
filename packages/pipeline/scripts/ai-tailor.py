@@ -19,6 +19,7 @@ Flow:
 
 import argparse
 import importlib
+import json
 import logging
 import os
 import re
@@ -38,7 +39,7 @@ except ImportError:
     print("❌ pyyaml required: pip install pyyaml")
     sys.exit(1)
 
-from lib.ai import DEFAULT_AI, call_ai, KEY_ENV, VALID_PROVIDERS, PROVIDER_MODELS
+from lib.ai import DEFAULT_AI, call_ai, KEY_ENV, VALID_PROVIDERS, PROVIDER_MODELS, record_ai_backends
 from lib.factcheck import check_text, letter_text, normalize_letter_company, rendered_letter_text
 from lib.locked_facts import application_company, default_facts_path, load_locked_facts, prompt_block
 from lib.common import setup_logging, REPO_ROOT
@@ -290,8 +291,8 @@ def trim_to_pages(app_dir, yml_path, tex_path, api_key, provider, page_limit, ma
 
         try:
             yaml.safe_load(trimmed)
-        except Exception as e:
-            _fail("Trim returned invalid YAML: %s", e)
+        except yaml.YAMLError:
+            _fail("Trim returned invalid YAML")
 
         _atomic_write(yml_path, trimmed)
 
@@ -364,15 +365,15 @@ No markdown fences, no comments, no explanations — just raw YAML.
         data = yaml.safe_load(yaml_text)
         if not isinstance(data, dict) or "personal" not in data:
             raise ValueError("Missing 'personal' key — not a valid CV YAML")
-    except Exception as e:
+    except (ValueError, yaml.YAMLError):
         if dry_run:
-            log.warning("%s returned invalid YAML: %s", provider, e)
+            log.warning("AI returned invalid YAML")
             print("--- AI response (cv-tailored.yml) ---")
             print(result)
             return None
         raw_path = os.path.join(app_dir, "cv-tailored-raw.txt")
         _atomic_write(raw_path, result)
-        log.warning("%s returned invalid YAML: %s", provider, e)
+        log.warning("AI returned invalid YAML")
         log.warning("Raw output saved to: %s", raw_path)
         log.warning("Fix the YAML manually and save as cv-tailored.yml")
         return None
@@ -458,15 +459,15 @@ closing_paragraph: >-
         data = yaml.safe_load(yaml_text)
         if not isinstance(data, dict) or "sections" not in data:
             raise ValueError("Missing 'sections' key — not a valid cover letter YAML")
-    except Exception as e:
+    except (ValueError, yaml.YAMLError):
         if dry_run:
-            log.warning("%s returned invalid YAML: %s", provider, e)
+            log.warning("AI returned invalid YAML")
             print("--- AI response (coverletter.yml) ---")
             print(result)
             return None
         raw_path = os.path.join(app_dir, "coverletter-raw.txt")
         _atomic_write(raw_path, result)
-        log.warning("%s returned invalid YAML: %s", provider, e)
+        log.warning("AI returned invalid YAML")
         log.warning("Raw output saved to: %s", raw_path)
         log.warning("Fix the YAML manually and save as coverletter.yml")
         return None
@@ -541,7 +542,7 @@ def validate_generated(path, cv_path, job_text, provider, api_key, model, letter
             raw = call_ai(prompt, provider, api_key, model=model)
             repaired = yaml.safe_load(extract_yaml_block(raw))
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, yaml.YAMLError) as exc:
-            log.warning("Repair failed: %s", exc)
+            log.warning("Repair failed (%s)", type(exc).__name__)
             repaired = None
         if not _preserves_structure(data, repaired):
             log.warning("Invalid repair for %s. Original YAML retained.", path)
@@ -606,7 +607,7 @@ def main():
 
     log = setup_logging(args.verbose)
 
-    from lib.ai_cli import canonical_provider, cli_available
+    from lib.ai_cli import BackendFailure, canonical_provider
 
     provider = canonical_provider(args.provider)
     model = args.model or None
@@ -616,11 +617,6 @@ def main():
 
     key_var = KEY_ENV[provider]
     api_key = os.environ.get(key_var) if key_var else None
-    if key_var and not api_key and not cli_available(provider):
-        log.error("Set %s or log in with the provider CLI", key_var)
-        log.error("   export %s=your-key-here", key_var)
-        sys.exit(1)
-
     print(f"🤖 Provider: {provider}" + (f" · Model: {model}" if model else ""), flush=True)
     if provider == "ollama":
         host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
@@ -688,6 +684,23 @@ def main():
         except Exception:
             pass
 
+    trace_path = os.path.join(app_dir, "ai-backend.json")
+    with record_ai_backends() as calls:
+        if not dry_run:
+            _atomic_write(trace_path, json.dumps({"ai_backend_used": None, "ai_backend_attempts": []}) + "\n")
+        try:
+            tailor_application(args, app_dir, job_url, job_text, provider, api_key, model, meta_company, meta_position)
+        except BackendFailure as exc:
+            raise SystemExit(str(exc)) from None
+        finally:
+            if not dry_run:
+                used = next((call["used"] for call in reversed(calls) if call["used"]), None)
+                trace = {"ai_backend_used": used, "ai_backend_attempts": calls}
+                _atomic_write(trace_path, json.dumps(trace, indent=2) + "\n")
+
+
+def tailor_application(args, app_dir, job_url, job_text, provider, api_key, model, meta_company, meta_position):
+    dry_run = args.dry_run
     # CV tailoring
     cv_yml_path = None
     if not args.cl_only:
@@ -724,7 +737,7 @@ def main():
             if changed and args.auto_trim:
                 refresh_corrected_pdf(app_dir, cv_yml_path, cv_tex, 2)
         elif not dry_run:
-            log.error("CV tailoring failed — see raw output above")
+            raise SystemExit("CV tailoring failed. Review cv-tailored-raw.txt")
 
     # Cover letter generation
     cl_yml_path = None
@@ -762,7 +775,7 @@ def main():
             if changed and args.auto_trim:
                 refresh_corrected_pdf(app_dir, cl_yml_path, cl_tex, 1)
         elif not dry_run:
-            raise SystemExit("Cover letter generation failed — see raw output above")
+            raise SystemExit("Cover letter generation failed. Review coverletter-raw.txt")
 
     print(f"\n✨ Done! Next steps:")
     print(f"   1. Review YAML files in {app_dir}/")
