@@ -28,6 +28,7 @@ import sys
 import tempfile
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +39,9 @@ except ImportError:
     sys.exit(1)
 
 from lib.ai import DEFAULT_AI, call_ai, KEY_ENV, VALID_PROVIDERS, PROVIDER_MODELS
-from lib.common import company_from_dirname, setup_logging, REPO_ROOT
+from lib.factcheck import check_text, letter_text, normalize_letter_company, rendered_letter_text
+from lib.locked_facts import application_company, default_facts_path, load_locked_facts, prompt_block
+from lib.common import setup_logging, REPO_ROOT
 
 # --- Script paths (resolved at import time) ---
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -229,7 +232,7 @@ def _app_tex_path(app_dir, kind, company, position):
     return os.path.join(app_dir, f"{kind}.tex")
 
 
-def trim_to_pages(app_dir, yml_path, tex_path, api_key, provider, page_limit, max_iterations=3, model=None):
+def trim_to_pages(app_dir, yml_path, tex_path, api_key, provider, page_limit, max_iterations=3, model=None, rules=None):
     """Render → compile → check pages → AI-trim loop until the PDF fits within page_limit.
 
     Raises TrimFailed if the document is still over the limit after max_iterations
@@ -281,6 +284,7 @@ def trim_to_pages(app_dir, yml_path, tex_path, api_key, provider, page_limit, ma
 
         model_label = f" ({model})" if model else ""
         print(f"   Asking {provider}{model_label} to trim...", flush=True)
+        prompt += "\n" + (rules or prompt_block(load_locked_facts(), application_company(Path(app_dir)), letter=is_cl))
         result = call_ai(prompt, provider, api_key, model=model)
         trimmed = extract_yaml_block(result)
 
@@ -303,6 +307,10 @@ def trim_to_pages(app_dir, yml_path, tex_path, api_key, provider, page_limit, ma
 # ---------------------------------------------------------------------------
 # Core tailoring functions
 # ---------------------------------------------------------------------------
+
+
+def _facts(cv_data_path):
+    return load_locked_facts(default_facts_path(str(Path(cv_data_path).parent)))
 
 
 def tailor_cv(app_dir, job_url, job_text, api_key, provider, cv_data_path="data/cv.yml", model=None, dry_run=False):
@@ -347,6 +355,8 @@ No markdown fences, no comments, no explanations — just raw YAML.
 6. **Tone**: Professional, leadership-focused, results-driven. Strong action verbs and metrics.
 7. **Length constraint**: Keep content concise — the final PDF must fit on 2 pages."""
 
+    company = application_company(Path(app_dir), job_text)
+    prompt += "\n" + prompt_block(_facts(cv_data_path), company, letter=False)
     result = call_ai(prompt, provider, api_key, model=model)
     yaml_text = extract_yaml_block(result)
 
@@ -388,8 +398,7 @@ def generate_cover_letter(
     with open(cv_data_path, encoding="utf-8") as f:
         cv_yaml = f.read()
 
-    app_name = os.path.basename(app_dir)
-    company = company_from_dirname(app_name)
+    company = application_company(Path(app_dir), job_text)
 
     prompt = f"""You are an expert career advisor specializing in Sales Engineering, \
 Pre-Sales, and Technical Leadership roles.
@@ -422,10 +431,10 @@ closing: "Best regards,"
 sections:
   - title: About Me
     content: >-
-      [3-4 sentences. Confident opening. Current role, scope (50+ HC, Continental Europe), key achievement.]
+      [3-4 sentences. Confident opening. Current role, scope and a key achievement from the resume.]
   - title: "Why {company}?"
     content: >-
-      [4-5 sentences. Genuine enthusiasm. Reference specific products, tech, market position, recent news.]
+      [4-5 sentences. Genuine enthusiasm. Reference specific details from the job posting.]
   - title: Why Me?
     content: >-
       [4-5 short paragraphs with **Bold Title:** format. Map strengths to company needs with metrics.]
@@ -441,6 +450,7 @@ closing_paragraph: >-
 - Tone: Confident but not arrogant. Strategic and business-oriented.
 - Length: Must fit on a single page when rendered."""
 
+    prompt += "\n" + prompt_block(_facts(cv_data_path), company)
     result = call_ai(prompt, provider, api_key, model=model)
     yaml_text = extract_yaml_block(result)
 
@@ -474,6 +484,82 @@ closing_paragraph: >-
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+
+
+def _preserves_structure(original, repaired):
+    if isinstance(original, dict):
+        return isinstance(repaired, dict) and all(
+            key in repaired and _preserves_structure(value, repaired[key]) for key, value in original.items()
+        )
+    if isinstance(original, list):
+        return (
+            isinstance(repaired, list)
+            and len(original) == len(repaired)
+            and all(_preserves_structure(old, new) for old, new in zip(original, repaired))
+        )
+    return isinstance(repaired, type(original))
+
+
+def validate_generated(path, cv_path, job_text, provider, api_key, model, letter):
+    path = Path(path)
+    facts = _facts(cv_path)
+    company = application_company(path.parent, job_text)
+    master = Path(cv_path).read_text(encoding="utf-8")
+    original = path.read_text(encoding="utf-8")
+    data = yaml.safe_load(original)
+    for attempt in range(2):
+        if letter:
+            normalized = normalize_letter_company(data, company, path.parent.name)
+            if normalized != data:
+                data = normalized
+                _atomic_write(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+        text = rendered_letter_text(data) if letter else letter_text(data)
+        report = check_text(
+            text, facts, company if letter else "", path.parent.name, sources=[master, job_text], require_cv_link=letter
+        )
+        for issue in report.issues:
+            log.warning("%s", issue.format())
+        if report.ok:
+            break
+        if attempt:
+            break
+        errors = "\n".join(issue.format() for issue in report.errors)
+        prompt = (
+            "Correct only the factual errors below. Preserve every field and the page limit. "
+            "Return the entire corrected YAML.\n"
+            + prompt_block(facts, company, letter)
+            + "\nErrors:\n"
+            + errors
+            + "\nJob posting:\n"
+            + job_text
+            + "\nMaster CV:\n"
+            + master
+            + "\nYAML to correct:\n"
+            + path.read_text(encoding="utf-8")
+        )
+        try:
+            raw = call_ai(prompt, provider, api_key, model=model)
+            repaired = yaml.safe_load(extract_yaml_block(raw))
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+            log.warning("Repair failed: %s", exc)
+            repaired = None
+        if not _preserves_structure(data, repaired):
+            log.warning("Invalid repair for %s. Original YAML retained.", path)
+            break
+        data = repaired
+        _atomic_write(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+    if report.errors and os.environ.get("FACTCHECK", "").lower() != "warn":
+        raise SystemExit(f"Fact check failed. Review {path}")
+    return path.read_text(encoding="utf-8") != original
+
+
+def refresh_corrected_pdf(app_dir, path, tex, page_limit):
+    # Auto-trim compiled the earlier YAML. Publish the corrected document.
+    xelatex = os.environ.get("XELATEX") or shutil.which("xelatex")
+    if xelatex:
+        pdf = render_and_compile(path, tex, app_dir, xelatex)
+        if not pdf or not 1 <= count_pdf_pages(pdf) <= page_limit:
+            raise SystemExit(f"Corrected document failed its {page_limit}-page check. Review {path}")
 
 
 def main():
@@ -622,9 +708,21 @@ def main():
                 cv_tex = _app_tex_path(app_dir, "CV", meta_company, meta_position)
                 print("📏 Auto-trimming CV to 2 pages...")
                 try:
-                    trim_to_pages(app_dir, cv_yml_path, cv_tex, api_key, provider, page_limit=2, model=model)
+                    trim_to_pages(
+                        app_dir,
+                        cv_yml_path,
+                        cv_tex,
+                        api_key,
+                        provider,
+                        page_limit=2,
+                        model=model,
+                        rules=prompt_block(_facts(args.cv_data), application_company(Path(app_dir), job_text), False),
+                    )
                 except TrimFailed as exc:
                     log.error("%s — continuing with cover letter", exc)
+            changed = validate_generated(cv_yml_path, args.cv_data, job_text, provider, api_key, model, letter=False)
+            if changed and args.auto_trim:
+                refresh_corrected_pdf(app_dir, cv_yml_path, cv_tex, 2)
         elif not dry_run:
             log.error("CV tailoring failed — see raw output above")
 
@@ -648,11 +746,23 @@ def main():
                 cl_tex = _app_tex_path(app_dir, "CoverLetter", meta_company, meta_position)
                 print("📏 Auto-trimming Cover Letter to 1 page...")
                 try:
-                    trim_to_pages(app_dir, cl_yml_path, cl_tex, api_key, provider, page_limit=1, model=model)
+                    trim_to_pages(
+                        app_dir,
+                        cl_yml_path,
+                        cl_tex,
+                        api_key,
+                        provider,
+                        page_limit=1,
+                        model=model,
+                        rules=prompt_block(_facts(args.cv_data), application_company(Path(app_dir), job_text), True),
+                    )
                 except TrimFailed as exc:
                     log.error("%s — cover letter YAML kept", exc)
+            changed = validate_generated(cl_yml_path, args.cv_data, job_text, provider, api_key, model, letter=True)
+            if changed and args.auto_trim:
+                refresh_corrected_pdf(app_dir, cl_yml_path, cl_tex, 1)
         elif not dry_run:
-            log.error("Cover letter generation failed — see raw output above")
+            raise SystemExit("Cover letter generation failed — see raw output above")
 
     print(f"\n✨ Done! Next steps:")
     print(f"   1. Review YAML files in {app_dir}/")

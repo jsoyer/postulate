@@ -303,3 +303,12 @@ def test_server_registers_expected_tools() -> None:
     dumped = json.dumps(sorted(names))
     assert "linkedin_scrape" not in dumped
     assert "send_email" not in dumped
+
+
+def test_ingest_stores_brand_on_metadata_and_tracker(tmp_path):
+    repo = CvRepo(tmp_path)
+    result = ingest_job(repo, "openai-mgr-startups", "Manager")
+    name = result["name"]
+    assert result["company"] == "OpenAI"
+    assert get_application(repo, name)["company"] == "OpenAI"
+    assert "company: OpenAI" in (repo.tracker / f"{name}.md").read_text()

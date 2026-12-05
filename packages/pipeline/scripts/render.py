@@ -19,6 +19,8 @@ except ImportError:
     sys.exit(1)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.factcheck import normalize_letter_company
+from lib.locked_facts import application_company
 from lib.common import setup_logging
 
 
@@ -274,7 +276,7 @@ def render_coverletter(cl_data, personal, theme=None, pdfa=False, draft=False, l
     r = cl_data["recipient"]
     sections.append("\\recipient")
     sections.append(f"  {{{process_text(r['name'])}}}")
-    sections.append(f"  {{{process_text(r['company'])}}}")
+    sections.append(f"  {{\\upshape {process_text(r['company'])}}}")
     sections.append("\\letterdate{\\today}")
     sections.append(f"\\lettertitle{{{process_text(cl_data['title'])}}}")
     sections.append(f"\\letteropening{{{process_text(cl_data['opening'])}}}")
@@ -955,6 +957,8 @@ def main():
                 log.error("Missing required key '%s' in %s", key, data_path)
                 sys.exit(1)
 
+        if (data_path.parent / "meta.yml").is_file() or (data_path.parent / "job.txt").is_file():
+            data = normalize_letter_company(data, application_company(data_path.parent), data_path.parent.name)
         output = render_coverletter(
             data, cv_data["personal"], theme=theme, pdfa=args.pdfa, draft=args.draft, lang=args.lang
         )

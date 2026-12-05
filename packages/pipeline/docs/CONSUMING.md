@@ -89,3 +89,20 @@ them on common distros).
 Git-push automation (`AUTO_PUSH`) is intentionally **not** part of the engine: commit
 and push semantics belong to the consumer's own workflow/wrapper, not to a shared
 build engine.
+
+### Locked facts and letter validation
+
+Copy `examples/locked_facts.yml` to `$DATA_DIR/locked_facts.yml` and set your
+exact name, years of experience and public CV URL. Omit optional fields that
+do not apply. Consumers without the file skip those checks. Set the display
+name in a `Company: Example Systems` line in the application's `job.txt`.
+
+`make tailor` checks generated YAML after trimming and attempts one AI repair
+per document. Remaining factual errors stop publication and leave the YAML for
+inspection. `make app` checks the rendered letter PDF before Drive deposit.
+Use `FACTCHECK=warn` with either target for advisory checks. Figures and
+versioned product names absent from the source material produce warnings.
+
+To check a single letter without an AI backend, run
+`python scripts/factcheck.py path/to/coverletter.yml --facts path/to/locked_facts.yml --cv-data path/to/cv.yml`.
+The same command accepts a text file or PDF.
