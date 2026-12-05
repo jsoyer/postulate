@@ -54,6 +54,7 @@ AWESOME_CV_DIR ?= awesome-cv
 OUT_DIR        ?= .
 TRACKER_DIR    ?= $(OUT_DIR)/tracker
 DRIVE_DIR      ?=
+export FACTCHECK
 export DATA_DIR APP_DIR AWESOME_CV_DIR OUT_DIR TRACKER_DIR DRIVE_DIR MCP_TOKEN RCLONE_REMOTE
 
 # Debug logging: DEBUG=1 → verbose LOG_LEVEL=DEBUG across all Python scripts.
@@ -171,7 +172,7 @@ app: ensure-tex-deps
 		echo "📄 Rendering CV from root $(DATA_DIR)/cv.yml..."; \
 		$(PYTHON) scripts/render.py -d "$(DATA_DIR)/cv.yml" -o "$$CV_TEX"; \
 	fi
-	@if [ -f "$(APP_DIR)/$(NAME)/coverletter.yml" ]; then \
+	@set -e; if [ -f "$(APP_DIR)/$(NAME)/coverletter.yml" ]; then \
 		echo "📨 Rendering application-specific cover letter..."; \
 		CV_DATA=$$([ -f "$(APP_DIR)/$(NAME)/cv-tailored.yml" ] && echo "$(APP_DIR)/$(NAME)/cv-tailored.yml" || echo "$(DATA_DIR)/cv.yml"); \
 		CL_TEX=$$(ls "$(APP_DIR)/$(NAME)/CoverLetter "*.tex 2>/dev/null | head -1); \
@@ -194,13 +195,19 @@ app: ensure-tex-deps
 			fi; \
 		done; \
 	fi
-	@for f in "$(APP_DIR)/$(NAME)/"*.tex; do \
+	@set -e; for f in "$(APP_DIR)/$(NAME)/"*.tex; do \
 		$(XELATEX) -output-directory="$(APP_DIR)/$(NAME)" "$$f"; \
 	done
 	@echo "✅ Built: $(APP_DIR)/$(NAME)/"
 	@echo ""
 	@echo "📏 Page check:"
 	@$(PYTHON) scripts/check-pages.py "$(APP_DIR)/$(NAME)"
+	@set -e; for letter in "$(APP_DIR)/$(NAME)"/*.pdf; do \
+		[ -f "$$letter" ] || continue; \
+		case "$$(basename "$$letter" | tr '[:upper:]' '[:lower:]' | tr -d ' ')" in \
+			cover*|*coverletter*) $(PYTHON) scripts/factcheck.py "$$letter" ;; \
+		esac; \
+	done
 	@if [ -n "$(DRIVE_DIR)" ]; then \
 		$(PYTHON) scripts/drive_deposit.py "$(APP_DIR)/$(NAME)" "$(DRIVE_DIR)"; \
 	fi

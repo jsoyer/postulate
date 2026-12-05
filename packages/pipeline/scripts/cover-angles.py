@@ -35,6 +35,7 @@ except ImportError:
     sys.exit(1)
 
 from lib.ai import call_ai, KEY_ENV, VALID_PROVIDERS
+from lib.locked_facts import application_company, load_locked_facts, prompt_block
 from lib.common import load_env, REPO_ROOT
 
 ANGLE_LABEL = {
@@ -203,7 +204,8 @@ def main():
         with open(meta_path, encoding="utf-8") as f:
             meta = yaml.safe_load(f) or {}
 
-    company = meta.get("company", app_dir.name)
+    company = application_company(app_dir)
+    facts = load_locked_facts()
     position = meta.get("position", "the role")
 
     job_text = ""
@@ -215,7 +217,7 @@ def main():
 
     cv_data_path = app_dir / "cv-tailored.yml"
     if not cv_data_path.exists():
-        cv_data_path = REPO_ROOT / "data" / "cv.yml"
+        cv_data_path = Path(os.environ.get("DATA_DIR", REPO_ROOT / "data")) / "cv.yml"
     with open(cv_data_path, encoding="utf-8") as f:
         cv_data = yaml.safe_load(f) or {}
 
@@ -246,7 +248,7 @@ def main():
         )
 
         try:
-            raw = call_ai(prompt, args.ai, api_key, temperature=0.5)
+            raw = call_ai(prompt + "\n" + prompt_block(facts, company), args.ai, api_key, temperature=0.5)
             cl_data = parse_yaml_safe(raw)
 
             # Validate structure

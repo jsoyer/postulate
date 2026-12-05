@@ -15,6 +15,7 @@ from typing import Any
 import yaml
 
 from cv_mcp import tracker as tracker_mod
+from scripts.lib.locked_facts import resolve_company_name
 
 STATUS_OUTCOME = {
     "Draft": "draft",
@@ -139,6 +140,7 @@ def ingest_job(
     if url:
         (app_dir / "job.url").write_text(url.strip() + "\n", encoding="utf-8")
     meta = _read_yaml(app_dir / "meta.yml")
+    company = resolve_company_name(company, name, job_text or _job_text(app_dir))
     meta.update(
         {
             "company": company,

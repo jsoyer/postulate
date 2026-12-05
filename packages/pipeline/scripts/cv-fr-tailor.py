@@ -32,6 +32,7 @@ except ImportError:
     sys.exit(1)
 
 from lib.ai import call_ai, KEY_ENV, VALID_PROVIDERS
+from lib.locked_facts import application_company, load_locked_facts, prompt_block
 from lib.common import load_env, REPO_ROOT
 
 
@@ -143,13 +144,14 @@ def main():
         with open(meta_path, encoding="utf-8") as f:
             meta = yaml.safe_load(f) or {}
 
-    company = meta.get("company", app_dir.name)
+    company = application_company(app_dir)
+    facts = load_locked_facts()
     position = meta.get("position", "")
 
     # --- Locate source CV ---
     cv_src = app_dir / "cv-tailored.yml"
     if not cv_src.exists():
-        cv_src = REPO_ROOT / "data" / "cv.yml"
+        cv_src = Path(os.environ.get("DATA_DIR", REPO_ROOT / "data")) / "cv.yml"
         if not cv_src.exists():
             print("❌ No cv-tailored.yml or data/cv.yml found")
             sys.exit(1)
@@ -163,7 +165,7 @@ def main():
     print(f"   AI: {args.ai}...")
 
     cv_prompt = CV_PROMPT_TEMPLATE.format(cv_yaml=cv_yaml)
-    cv_raw = call_ai(cv_prompt, args.ai, api_key)
+    cv_raw = call_ai(cv_prompt + "\n" + prompt_block(facts, company, letter=False), args.ai, api_key)
     cv_cleaned = extract_yaml_block(cv_raw)
     cv_cleaned = fix_yaml_bold(cv_cleaned)
 
@@ -184,7 +186,7 @@ def main():
         print(f"\n   Translating cover letter...")
         cl_yaml = cl_src.read_text(encoding="utf-8")
         cl_prompt = CL_PROMPT_TEMPLATE.format(cl_yaml=cl_yaml)
-        cl_raw = call_ai(cl_prompt, args.ai, api_key)
+        cl_raw = call_ai(cl_prompt + "\n" + prompt_block(facts, company), args.ai, api_key)
         cl_cleaned = extract_yaml_block(cl_raw)
         cl_cleaned = fix_yaml_bold(cl_cleaned)
 
