@@ -16,9 +16,17 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TypedDict
+
+from lib import ai_cli
 
 log = logging.getLogger(__name__)
 
@@ -293,6 +301,32 @@ def call_ollama(
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_AI_FALLBACK = "claude,codex,grok"
+
+
+class BackendAttempt(TypedDict):
+    backend: str
+    status: str
+
+
+class BackendCall(TypedDict):
+    used: str | None
+    attempts: list[BackendAttempt]
+
+
+_backend_calls: ContextVar[list[BackendCall] | None] = ContextVar("backend_calls", default=None)
+
+
+@contextmanager
+def record_ai_backends() -> Iterator[list[BackendCall]]:
+    calls: list[BackendCall] = []
+    token = _backend_calls.set(calls)
+    try:
+        yield calls
+    finally:
+        _backend_calls.reset(token)
+
+
 def call_ai(
     prompt: str,
     provider: str,
@@ -301,17 +335,67 @@ def call_ai(
     model: str | None = None,
     temperature: float = 0.4,
     max_tokens: int = 4096,
+    fallback: bool = True,
 ) -> str:
-    """Dispatch to subscription CLI if logged in, else API key.
+    """Try the requested backend, then AI_FALLBACK, with safe diagnostics."""
+    first = ai_cli.canonical_provider(provider)
+    if first not in VALID_PROVIDERS:
+        raise ValueError(f"Unknown provider. Valid: {sorted(VALID_PROVIDERS)}")
+    configured = os.environ.get("AI_FALLBACK", DEFAULT_AI_FALLBACK) if fallback else ""
+    alternatives = [ai_cli.canonical_provider(name.strip().lower()) for name in configured.split(",") if name.strip()]
+    chain = dict.fromkeys([first, *alternatives])
+    if chain.keys() - VALID_PROVIDERS:
+        raise ValueError(f"Unknown provider in AI_FALLBACK. Valid: {sorted(VALID_PROVIDERS)}")
 
-    Set AI_PREFER_API=1 to force the key path when both exist.
-    If the CLI is on PATH but auth fails, fall back to api_key when set.
-    """
-    from lib.ai_cli import call_cli, canonical_provider, cli_available, cli_spec_for
+    trace: BackendCall = {"used": None, "attempts": []}
+    calls = _backend_calls.get()
+    if calls is not None:
+        calls.append(trace)
+    tried_clis: set[str] = set()
+    for backend in chain:
+        key_env = KEY_ENV[backend]
+        key = (api_key if backend == first else None) or (os.environ.get(key_env) if key_env else None)
+        try:
+            result = _call_backend(
+                prompt,
+                backend,
+                key,
+                model=model if backend == first else None,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tried_clis=tried_clis,
+            )
+            if not isinstance(result, str) or not result.strip():
+                raise ai_cli.BackendFailure("empty output")
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            reason = ai_cli.failure_reason(exc)
+            trace["attempts"].append({"backend": backend, "status": reason})
+            log.warning("AI backend %s: %s", backend, reason)
+            continue
+        trace["used"] = backend
+        trace["attempts"].append({"backend": backend, "status": "used"})
+        if backend == first:
+            print(f"AI backend used: {backend}", file=sys.stderr, flush=True)
+        else:
+            reason = trace["attempts"][0]["status"]
+            print(f"AI backend used: {backend} (fallback from {first}: {reason})", file=sys.stderr, flush=True)
+        return result
 
-    provider = canonical_provider(provider)
-    if provider not in VALID_PROVIDERS:
-        raise ValueError(f"Unknown provider: '{provider}'. Valid: {sorted(VALID_PROVIDERS)}")
+    summary = ", ".join(f"{a['backend']} ({a['status']})" for a in trace["attempts"])
+    raise ai_cli.BackendFailure("exhausted", f"No AI backend succeeded. Backend chain: {summary}")
+
+
+def _call_backend(
+    prompt: str,
+    provider: str,
+    api_key: str | None,
+    *,
+    model: str | None,
+    temperature: float,
+    max_tokens: int,
+    tried_clis: set[str],
+) -> str:
+    """Dispatch one backend while preserving its CLI and API preferences."""
     if provider == "ollama":
         return call_ollama(prompt, temperature=temperature)
 
@@ -322,21 +406,22 @@ def call_ai(
         url = os.environ.get("OPENCODE_URL")
         if url:
             return call_opencode_http(prompt, model=chosen, base_url=url)
-        if cli_available("opencode"):
-            return call_cli("opencode", prompt, model=chosen)
-        raise ValueError(
-            "opencode requires OPENCODE_URL (opencode serve) or `opencode` on PATH. "
-            "Choose a model with MODEL=openai/gpt-5.4"
-        )
+        if not ai_cli.cli_available("opencode"):
+            raise ai_cli.BackendFailure("unavailable")
+        return ai_cli.call_cli("opencode", prompt, model=chosen)
 
+    spec = ai_cli.cli_spec_for(provider)
+    cli_ready = spec is not None and ai_cli.cli_available(provider) and spec.binary not in tried_clis
+    has_api = bool(api_key) and provider in {"claude", "openai", "mistral", "grok"}
     prefer_api = os.environ.get("AI_PREFER_API", "").strip().lower() in {"1", "true", "yes"}
-    if not prefer_api and cli_available(provider):
+    if spec and cli_ready and not (prefer_api and has_api):
+        tried_clis.add(spec.binary)
         try:
-            return call_cli(provider, prompt, model=model)
-        except Exception as exc:
-            if not api_key:
+            return ai_cli.call_cli(provider, prompt, model=model)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            if not has_api:
                 raise
-            log.warning("%s CLI failed (%s); falling back to API key", provider, exc)
+            log.warning("%s CLI failed (%s), trying its API", provider, ai_cli.failure_reason(exc))
 
     if api_key:
         if provider == "claude":
@@ -380,12 +465,4 @@ def call_ai(
                 max_tokens=max_tokens,
             )
 
-    if cli_available(provider):
-        return call_cli(provider, prompt, model=model)
-
-    key_name = KEY_ENV.get(provider)
-    spec = cli_spec_for(provider)
-    cli_hint = f" or log in with `{spec.binary}`" if spec else ""
-    if key_name:
-        raise ValueError(f"{provider} requires an API key (set {key_name}){cli_hint}")
-    raise ValueError(f"{provider} requires a logged-in CLI{cli_hint}")
+    raise ai_cli.BackendFailure("unavailable")

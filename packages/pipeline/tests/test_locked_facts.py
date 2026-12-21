@@ -1,4 +1,7 @@
 import importlib
+import shutil
+import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -57,6 +60,63 @@ def test_errors_and_source_warnings():
     assert {i.code for i in report.errors} == {"company_slug", "company_case", "cv_link_missing"}
     assert sorted(i.code for i in report.warnings) == ["unverified_figure"] * 2 + ["unverified_product"] * 2
     assert not check_text(text, {}, sources=[text]).warnings
+
+
+
+@pytest.mark.parametrize("phrase", ["Over 14 years", "More than 14 years", "Nearly 14 years", "About 14 years",
+                                  "14 years", "14+ years", "Over 14+ years", "Over 14 Years"])
+def test_duration_is_not_a_product(phrase):
+    report = check_text(f"{phrase} with Widget 9 Ultra.", FACTS, require_cv_link=False)
+    assert [issue.excerpt for issue in report.warnings if issue.code == "unverified_product"] == ["Widget 9 Ultra"]
+
+
+def test_rendered_link_keeps_complete_destination_and_short_label(tmp_path):
+    renderer = importlib.import_module("render")
+    url = "https://www.linkedin.com/in/example-profile/"
+    facts = {**FACTS, "cv_url": url}
+    label = "linkedin.com/in/example-profile"
+    personal = yaml.safe_load((Path(tailor.__file__).resolve().parents[1] / "data/cv.yml").read_text())["personal"]
+    letter = {
+        "recipient": {"name": "Hiring Team", "company": "Example"},
+        "title": "Application",
+        "opening": "Dear Hiring Team,",
+        "closing": "Sincerely,",
+        "sections": [],
+        "closing_paragraph": f"My CV is available at {url}.",
+    }
+    tex = tmp_path / "CoverLetter.tex"
+    tex.write_text(renderer.render_coverletter(letter, personal))
+    assert rf"\href{{{url}}}{{{label}}}." in tex.read_text()
+    assert check_text(cli.read_letter(tex), facts).ok
+    # The PDF checker requires the full profile path in extracted visible text.
+    assert check_text(f"My CV is available at\n{label}.", facts).ok
+    assert any(issue.code == "cv_link_missing" for issue in check_text(label[:-2], facts).errors)
+
+
+@pytest.mark.skipif(shutil.which("xelatex") is None, reason="XeLaTeX is required to compile a PDF")
+def test_link_fits_and_remains_clickable_in_pdf(tmp_path):
+    from pypdf import PdfReader
+
+    renderer = importlib.import_module("render")
+    url = "https://www.linkedin.com/in/example-profile/"
+    tex = tmp_path / "CoverLetter.tex"
+    prose = renderer.render_letter_prose(f"My CV is available at {url}.")
+    # Use a narrow paragraph so the full URL would be too wide on its own.
+    tex.write_text(
+        "\\documentclass{article}\n\\usepackage{hyperref}\n\\begin{document}\n"
+        f"\\parbox{{145pt}}{{{prose}}}\n\\end{{document}}\n"
+    )
+    proc = subprocess.run(
+        ["xelatex", "-interaction=nonstopmode", "-halt-on-error", tex.name],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout
+    assert "Overfull" not in proc.stdout
+    pdf = tex.with_suffix(".pdf")
+    assert check_text(cli.read_letter(pdf), {**FACTS, "cv_url": url}).ok
+    annotations = PdfReader(pdf).pages[0]["/Annots"]
+    assert any(annotation.get_object()["/A"]["/URI"] == url for annotation in annotations)
+
 
 
 def test_prompt_and_single_repair(tmp_path):

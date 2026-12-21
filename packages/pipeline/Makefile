@@ -37,9 +37,12 @@ export LINKEDIN_ACCESS_TOKEN
 # User can still pass: make render LANG=fr
 LANG :=
 
-# AI provider for make tailor (default: gemini)
+# AI provider for make tailor (default: claude)
 # Usage: make tailor NAME=... AI=claude
 AI ?= claude
+AI_FALLBACK ?= claude,codex,grok
+TAILOR_GIT ?= 1
+export AI_FALLBACK
 
 # ---------------------------------------------------------------------------
 # Parameterized, CWD-independent engine surface (Shared Contract).
@@ -340,26 +343,6 @@ tailor:
 	@test -n "$(NAME)" || (echo "Usage: make tailor NAME=2026-02-snowflake" && exit 1)
 	@test -d "$(APP_DIR)/$(NAME)" || (echo "Directory $(APP_DIR)/$(NAME) not found" && exit 1)
 	@case "$(TARGET)" in cv|cl|both) ;; *) echo "❌ TARGET must be cv, cl, or both" && exit 1 ;; esac
-	@case "$(AI)" in \
-		claude)  test -n "$(ANTHROPIC_API_KEY)" || command -v claude >/dev/null \
-			|| (echo "❌ Set ANTHROPIC_API_KEY or log in: claude" && exit 1) ;; \
-		openai|chatgpt)  test -n "$(OPENAI_API_KEY)"    || command -v codex >/dev/null \
-			|| (echo "❌ Set OPENAI_API_KEY or log in: codex" && exit 1) ;; \
-		mistral) test -n "$(MISTRAL_API_KEY)"   \
-			|| (echo "❌ Set MISTRAL_API_KEY (https://console.mistral.ai/)" && exit 1) ;; \
-		ollama)  ;; \
-		grok)    test -n "$(XAI_API_KEY)"       || command -v grok >/dev/null \
-			|| (echo "❌ Set XAI_API_KEY or log in: grok login" && exit 1) ;; \
-		cursor)  command -v cursor-agent >/dev/null \
-			|| (echo "❌ Install cursor-agent and log in" && exit 1) ;; \
-		codex)   command -v codex >/dev/null \
-			|| (echo "❌ Log in: codex login" && exit 1) ;; \
-		opencode) command -v opencode >/dev/null || test -n "$(OPENCODE_URL)" \
-			|| (echo "❌ opencode CLI or OPENCODE_URL=http://127.0.0.1:4096" && exit 1) ;; \
-		antigravity|agy|gemini) command -v agy >/dev/null \
-			|| (echo "❌ Install Antigravity CLI: curl -fsSL https://antigravity.google/cli/install.sh | bash" && exit 1) ;; \
-		*)       echo "❌ Unknown AI provider: $(AI). Valid: claude grok codex antigravity opencode openai chatgpt cursor mistral ollama" && exit 1 ;; \
-	esac
 	@if [ -f "$(APP_DIR)/$(NAME)/job.txt" ]; then \
 		echo "📊 Pre-tailoring ATS score:"; \
 		$(PYTHON) scripts/ats-score.py "$(APP_DIR)/$(NAME)" --json > /tmp/ats-before.json 2>/dev/null; \
@@ -405,9 +388,20 @@ print(f'   Score: {a:.0f}% ({sign}{d:.0f}%)')" 2>/dev/null || true; \
 		rm -f /tmp/ats-before.json /tmp/ats-after.json; \
 	fi
 	@echo ""
-	@git add "$(APP_DIR)/$(NAME)/" && \
-		git diff --cached --quiet || \
-		(git commit -m "tailor: $(NAME)" && git push)
+	@set -e; if [ "$(TAILOR_GIT)" = "0" ]; then \
+		echo "git commit skipped (TAILOR_GIT=0)"; \
+	elif ! git -C "$(APP_DIR)" rev-parse --show-toplevel >/dev/null 2>&1; then \
+		echo "git commit skipped (APP_DIR is outside Git)"; \
+	elif ! git -C "$(APP_DIR)" symbolic-ref -q HEAD >/dev/null; then \
+		echo "git commit skipped (detached HEAD)"; \
+	else \
+		path="./$(NAME)/"; \
+		git -C "$(APP_DIR)" add -- "$$path"; \
+		if ! git -C "$(APP_DIR)" diff --cached --quiet -- "$$path"; then \
+			git -C "$(APP_DIR)" commit -m "tailor: $(NAME)" --only -- "$$path"; \
+			git -C "$(APP_DIR)" push; \
+		fi; \
+	fi
 
 # Full pipeline: AI tailor → review (render + compile + validate + ATS score)
 # NAME is auto-detected from the current apply/* branch when not provided.

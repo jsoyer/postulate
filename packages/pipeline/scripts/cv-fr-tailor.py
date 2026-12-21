@@ -31,7 +31,7 @@ except ImportError:
     print("❌ PyYAML required: pip install pyyaml")
     sys.exit(1)
 
-from lib.ai import call_ai, KEY_ENV, VALID_PROVIDERS
+from lib.ai import call_ai, VALID_PROVIDERS
 from lib.locked_facts import application_company, load_locked_facts, prompt_block
 from lib.common import load_env, REPO_ROOT
 
@@ -132,12 +132,6 @@ def main():
         print(f"❌ Directory not found: {app_dir}")
         sys.exit(1)
 
-    key_env = KEY_ENV.get(args.ai)
-    api_key = os.environ.get(key_env, "") if key_env else ""
-    if key_env and not api_key:
-        print(f"❌ {key_env} not set — add it to .env or export it")
-        sys.exit(1)
-
     meta_path = app_dir / "meta.yml"
     meta = {}
     if meta_path.exists():
@@ -165,7 +159,7 @@ def main():
     print(f"   AI: {args.ai}...")
 
     cv_prompt = CV_PROMPT_TEMPLATE.format(cv_yaml=cv_yaml)
-    cv_raw = call_ai(cv_prompt + "\n" + prompt_block(facts, company, letter=False), args.ai, api_key)
+    cv_raw = call_ai(cv_prompt + "\n" + prompt_block(facts, company, letter=False), args.ai)
     cv_cleaned = extract_yaml_block(cv_raw)
     cv_cleaned = fix_yaml_bold(cv_cleaned)
 
@@ -186,7 +180,7 @@ def main():
         print(f"\n   Translating cover letter...")
         cl_yaml = cl_src.read_text(encoding="utf-8")
         cl_prompt = CL_PROMPT_TEMPLATE.format(cl_yaml=cl_yaml)
-        cl_raw = call_ai(cl_prompt + "\n" + prompt_block(facts, company), args.ai, api_key)
+        cl_raw = call_ai(cl_prompt + "\n" + prompt_block(facts, company), args.ai)
         cl_cleaned = extract_yaml_block(cl_raw)
         cl_cleaned = fix_yaml_bold(cl_cleaned)
 

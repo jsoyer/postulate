@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import json
 import sys
 from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -275,8 +278,69 @@ def test_start_engine_creates_log_when_app_dir_missing(tmp_path: Path, monkeypat
     script = seen["cmd"][2]
     assert seen["cmd"][:2] == ["bash", "-c"]
     assert "TARGET=both" in script
+    assert "TAILOR_GIT=0" in script
     assert "make tailor" in script
     assert "make app" in script
+
+
+
+def test_get_application_reports_backend_after_tailor(tmp_path, monkeypatch) -> None:
+    from cv_mcp import server
+    from lib import ai_cli
+
+    repo = CvRepo(tmp_path)
+    app_dir = tmp_path / "applications" / "2026-08-acme"
+    app_dir.mkdir(parents=True)
+    (app_dir / "job.txt").write_text("Leadership role at Acme.")
+    cv = tmp_path / "cv.yml"
+    cv.write_text("personal: {}")
+    url = "https://example.org/cv/"
+    (tmp_path / "locked_facts.yml").write_text(yaml.safe_dump({"cv_url": url}))
+    monkeypatch.delenv("FACTCHECK", raising=False)
+
+    def mock_cli(backend, prompt, *, model=None):
+        if backend == "claude":
+            raise ai_cli.BackendFailure("hook")
+        assert backend == "codex"
+        content = f"Acme leadership role. {url}" if "YAML to correct:" in prompt else "Acme leadership role."
+        return yaml.safe_dump({"sections": [{"content": content}]})
+
+    monkeypatch.setattr(ai_cli, "cli_available", lambda _: True)
+    monkeypatch.setattr(ai_cli, "call_cli", mock_cli)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("AI_FALLBACK", "codex")
+    monkeypatch.setattr(sys, "argv", ["ai-tailor.py", str(app_dir), "--cl-only", "--cv-data", str(cv)])
+    monkeypatch.setattr(server, "_repo", lambda: repo)
+
+    importlib.import_module("ai-tailor").main()
+    response = json.loads(asyncio.run(server.cv_get_application(server.GetAppInput(name=app_dir.name))))
+    assert response["ok"] and response["has_cover_letter"]
+    assert response["ai_backend_used"] == "codex"
+    attempt = {"used": "codex", "attempts": [
+        {"backend": "claude", "status": "hook"}, {"backend": "codex", "status": "used"},
+    ]}
+    assert response["ai_backend_attempts"] == [attempt, attempt]
+    assert url in (app_dir / "coverletter.yml").read_text()
+
+
+def test_wait_pipeline_does_not_build_after_failed_tailor(tmp_path, monkeypatch) -> None:
+    repo = CvRepo(tmp_path, engine_root=tmp_path / "engine")
+    repo.engine.mkdir()
+    (repo.engine / "Makefile").touch()
+    commands = []
+
+    def make(cmd, **kwargs):
+        from subprocess import CompletedProcess
+
+        commands.append(cmd)
+        return CompletedProcess(cmd, 2, stdout="", stderr="Fact check failed")
+
+    monkeypatch.setattr("cv_mcp.pipeline.subprocess.run", make)
+    result = run_pipeline(repo, "Acme", "SE", confirm=True, wait=True)
+    assert not result["ok"]
+    assert commands[0][:2] == ["make", "tailor"]
+    assert "TAILOR_GIT=0" in commands[0]
+    assert len(commands) == 1
 
 
 def test_start_engine_rejects_unsafe_name(tmp_path: Path) -> None:

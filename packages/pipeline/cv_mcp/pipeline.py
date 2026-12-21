@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -239,6 +240,12 @@ def get_application(repo: CvRepo, name: str) -> dict[str, Any]:
         )
     meta = _read_yaml(app_dir / "meta.yml")
     pdfs = sorted(str(p.relative_to(repo.root)) for p in app_dir.glob("*.pdf"))
+    try:
+        trace = json.loads((app_dir / "ai-backend.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        trace = {}
+    if not isinstance(trace, dict):
+        trace = {}
     return {
         "name": app_dir.name,
         "folder": str(app_dir.relative_to(repo.root)),
@@ -251,6 +258,8 @@ def get_application(repo: CvRepo, name: str) -> dict[str, Any]:
         "pdfs": pdfs,
         "has_tailored_cv": (app_dir / "cv-tailored.yml").is_file(),
         "has_cover_letter": (app_dir / "coverletter.yml").is_file(),
+        "ai_backend_used": trace.get("ai_backend_used"),
+        "ai_backend_attempts": trace.get("ai_backend_attempts", []),
     }
 
 
@@ -578,6 +587,7 @@ def _contract_args(repo: CvRepo) -> list[str]:
         f"OUT_DIR={repo.root}",
         f"AWESOME_CV_DIR={repo.engine / 'awesome-cv'}",
         f"PYTHON={sys.executable}",
+        "TAILOR_GIT=0",
     ]
 
 
@@ -712,23 +722,27 @@ def run_pipeline(
     )
     steps: list[dict[str, Any]] = [{"ingest": ingested}]
     ran_engine = False
+    engine_failed = False
     engine_started = False
     if engine_available(repo):
         if wait:
             tailor_args = ["tailor", f"NAME={ingested['name']}", f"AI={ai}"]
             if model:
                 tailor_args.append(f"MODEL={model}")
-            tailor = _run_make(repo, tailor_args, timeout=300)
+            tailor = _run_make(repo, tailor_args, timeout=3600)
             steps.append({"tailor": tailor})
-            build = _run_make(repo, ["app", f"NAME={ingested['name']}"], timeout=180)
-            steps.append({"build": build})
-            ran_engine = tailor["returncode"] == 0 or build["returncode"] == 0
+            engine_failed = tailor["returncode"] != 0
+            if not engine_failed:
+                build = _run_make(repo, ["app", f"NAME={ingested['name']}"], timeout=180)
+                steps.append({"build": build})
+                engine_failed = build["returncode"] != 0
+            ran_engine = not engine_failed
         else:
             started = _start_engine(repo, ingested["name"], ai, model)
             steps.append({"engine": started})
             engine_started = True
     app = get_application(repo, ingested["name"])
-    driven = deposit_pdfs(repo, ingested["name"]) if app["pdfs"] else []
+    driven = deposit_pdfs(repo, ingested["name"]) if app["pdfs"] and not engine_failed else []
     if ran_engine and app["pdfs"]:
         nxt = (
             "Review the PDFs. Call cv_draft_application, then create a Gmail "
@@ -743,6 +757,8 @@ def run_pipeline(
             "Poll cv_get_application until has_tailored_cv is true, then "
             "cv_draft_application. Gmail DRAFT only — do not send."
         )
+    elif engine_failed:
+        nxt = "Tailor or PDF build failed. Check the engine output in steps."
     elif engine_available(repo):
         nxt = "Engine ran but no PDFs were found. Check make tailor / make app output in steps."
     else:
@@ -751,7 +767,7 @@ def run_pipeline(
             "Folder and tracker note are already created."
         )
     return {
-        "ok": True,
+        "ok": not engine_failed,
         "name": ingested["name"],
         "recommendation": qualification["recommendation"],
         "qualification": qualification,
